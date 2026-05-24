@@ -21,7 +21,8 @@ RESULT_STRING = TEST PASSED
 
 VPP := v++
 VPP_PFLAGS :=
-CMD_ARGS = $(BUILD_DIR)/vadd.xclbin $(BUILD_DIR)/vsub.xclbin $(BUILD_DIR)/vmult.xclbin
+# Combined xclbin: all 3 kernels in one binary → one load, three ops
+CMD_ARGS = $(PARENT_XCLBIN)
 SDCARD := sd_card
 
 include config.mk
@@ -45,12 +46,11 @@ EXECUTABLE = ./rtl_dfx_ops
 EMCONFIG_DIR = $(TEMP_DIR)
 EMU_DIR = $(SDCARD)/data/emulation
 
-BINARY_CONTAINERS += $(BUILD_DIR)/vadd.xclbin
-BINARY_CONTAINER_vadd_OBJS += $(TEMP_DIR)/vadd.xo
-BINARY_CONTAINERS += $(BUILD_DIR)/vsub.xclbin
-BINARY_CONTAINER_vsub_OBJS += $(TEMP_DIR)/vsub.xo
-BINARY_CONTAINERS += $(BUILD_DIR)/vmult.xclbin
-BINARY_CONTAINER_vmult_OBJS += $(TEMP_DIR)/vmult.xo
+# DFX: Link all 3 XOs together with prFlow=1 to generate
+# parent xclbin + partial xclbins for each reconfigurable partition
+PARENT_XCLBIN = $(BUILD_DIR)/binary_container_1.xclbin
+BINARY_CONTAINERS += $(PARENT_XCLBIN)
+BINARY_CONTAINER_binary_container_1_OBJS += $(TEMP_DIR)/vadd.xo $(TEMP_DIR)/vsub.xo $(TEMP_DIR)/vmult.xo
 
 CP = cp -rf
 
@@ -66,32 +66,14 @@ build: check-vitis check-device $(BINARY_CONTAINERS)
 .PHONY: xclbin
 xclbin: build
 
-# Build each xclbin independently (each is a separate DFX partial bitstream)
-$(BUILD_DIR)/vadd.xclbin: $(BINARY_CONTAINER_vadd_OBJS)
+# DFX unified link: all 3 XOs linked in one step with prFlow=1
+$(PARENT_XCLBIN): $(BINARY_CONTAINER_binary_container_1_OBJS)
 	mkdir -p $(BUILD_DIR)
 ifeq ($(HOST_ARCH), x86)
-	$(VPP) $(VPP_FLAGS) -l $(VPP_LDFLAGS) --temp_dir $(TEMP_DIR) -o'$(BUILD_DIR)/vadd.link.xclbin' $(+)
-	$(VPP) -p $(BUILD_DIR)/vadd.link.xclbin -t $(TARGET) --platform $(PLATFORM) --package.out_dir $(PACKAGE_OUT) -o $(BUILD_DIR)/vadd.xclbin
+	$(VPP) $(VPP_FLAGS) -l $(VPP_LDFLAGS) --temp_dir $(TEMP_DIR) --config pr_dfx.cfg -o'$(BUILD_DIR)/binary_container_1.link.xclbin' $(+)
+	$(VPP) -p $(BUILD_DIR)/binary_container_1.link.xclbin -t $(TARGET) --platform $(PLATFORM) --package.out_dir $(PACKAGE_OUT) -o $(PARENT_XCLBIN)
 else
-	$(VPP) $(VPP_FLAGS) -l $(VPP_LDFLAGS) --temp_dir $(TEMP_DIR) -o'$(BUILD_DIR)/vadd.xclbin' $(+)
-endif
-
-$(BUILD_DIR)/vsub.xclbin: $(BINARY_CONTAINER_vsub_OBJS)
-	mkdir -p $(BUILD_DIR)
-ifeq ($(HOST_ARCH), x86)
-	$(VPP) $(VPP_FLAGS) -l $(VPP_LDFLAGS) --temp_dir $(TEMP_DIR) -o'$(BUILD_DIR)/vsub.link.xclbin' $(+)
-	$(VPP) -p $(BUILD_DIR)/vsub.link.xclbin -t $(TARGET) --platform $(PLATFORM) --package.out_dir $(PACKAGE_OUT) -o $(BUILD_DIR)/vsub.xclbin
-else
-	$(VPP) $(VPP_FLAGS) -l $(VPP_LDFLAGS) --temp_dir $(TEMP_DIR) -o'$(BUILD_DIR)/vsub.xclbin' $(+)
-endif
-
-$(BUILD_DIR)/vmult.xclbin: $(BINARY_CONTAINER_vmult_OBJS)
-	mkdir -p $(BUILD_DIR)
-ifeq ($(HOST_ARCH), x86)
-	$(VPP) $(VPP_FLAGS) -l $(VPP_LDFLAGS) --temp_dir $(TEMP_DIR) -o'$(BUILD_DIR)/vmult.link.xclbin' $(+)
-	$(VPP) -p $(BUILD_DIR)/vmult.link.xclbin -t $(TARGET) --platform $(PLATFORM) --package.out_dir $(PACKAGE_OUT) -o $(BUILD_DIR)/vmult.xclbin
-else
-	$(VPP) $(VPP_FLAGS) -l $(VPP_LDFLAGS) --temp_dir $(TEMP_DIR) -o'$(BUILD_DIR)/vmult.xclbin' $(+)
+	$(VPP) $(VPP_FLAGS) -l $(VPP_LDFLAGS) --temp_dir $(TEMP_DIR) --config pr_dfx.cfg -o $(PARENT_XCLBIN) $(+)
 endif
 
 $(EXECUTABLE): $(HOST_SRCS) | check-xrt
@@ -133,7 +115,7 @@ endif
 
 sd_card: $(BINARY_CONTAINERS) $(EXECUTABLE) gen_run_app
 ifneq ($(HOST_ARCH), x86)
-	$(VPP) $(VPP_PFLAGS) -p $(BUILD_DIR)/vadd.xclbin -t $(TARGET) --platform $(PLATFORM) --package.out_dir $(PACKAGE_OUT) --package.rootfs $(EDGE_COMMON_SW)/rootfs.ext4 --package.sd_file $(SD_IMAGE_FILE) --package.sd_file xrt.ini --package.sd_file $(RUN_APP_SCRIPT) --package.sd_file $(EXECUTABLE) -o vadd.xclbin
+	$(VPP) $(VPP_PFLAGS) -p $(PARENT_XCLBIN) -t $(TARGET) --platform $(PLATFORM) --package.out_dir $(PACKAGE_OUT) --package.rootfs $(EDGE_COMMON_SW)/rootfs.ext4 --package.sd_file $(SD_IMAGE_FILE) --package.sd_file xrt.ini --package.sd_file $(RUN_APP_SCRIPT) --package.sd_file $(EXECUTABLE) -o binary_container_1.xclbin
 endif
 
 clean:

@@ -20,8 +20,13 @@ static double elapsed_ms(TimePoint t0, TimePoint t1) {
 
 struct OpInfo {
     const char* name;
-    const char* xclbin;
     const char* kernel_name;
+};
+
+static const OpInfo ops[] = {
+    {"Vector Add",  "krnl_vadd_rtl"},
+    {"Vector Sub",  "krnl_vsub_rtl"},
+    {"Vector Mult", "krnl_vmult_rtl"},
 };
 
 static void compute_golden(const std::vector<int>& A, const std::vector<int>& B,
@@ -35,66 +40,18 @@ static void compute_golden(const std::vector<int>& A, const std::vector<int>& B,
     }
 }
 
-static bool run_kernel(xrt::device& device, const std::string& xclbin_path,
-                       const std::string& kernel_name,
-                       const std::vector<int>& A, const std::vector<int>& B,
-                       std::vector<int>& C,
-                       double& load_ms, double& exec_ms, double& total_ms) {
-    auto t_start = now();
-
-    // Load xclbin (DFX partial reconfiguration)
-    auto t0 = now();
-    auto uuid = device.load_xclbin(xclbin_path);
-    auto krnl = xrt::kernel(device, uuid, kernel_name);
-    auto t1 = now();
-    load_ms = elapsed_ms(t1, t0);
-
-    // Allocate buffers
-    size_t size_bytes = sizeof(int) * DATA_SIZE;
-    auto bo_a = xrt::bo(device, size_bytes, krnl.group_id(0));
-    auto bo_b = xrt::bo(device, size_bytes, krnl.group_id(1));
-    auto bo_c = xrt::bo(device, size_bytes, krnl.group_id(2));
-
-    auto a_map = bo_a.map<int*>();
-    auto b_map = bo_b.map<int*>();
-    auto c_map = bo_c.map<int*>();
-
-    std::memcpy(a_map, A.data(), size_bytes);
-    std::memcpy(b_map, B.data(), size_bytes);
-    std::fill(c_map, c_map + DATA_SIZE, 0);
-
-    bo_a.sync(XCL_BO_SYNC_BO_TO_DEVICE);
-    bo_b.sync(XCL_BO_SYNC_BO_TO_DEVICE);
-
-    // Run kernel
-    auto t2 = now();
-    auto run = krnl(bo_a, bo_b, bo_c, DATA_SIZE);
-    run.wait();
-    auto t3 = now();
-    exec_ms = elapsed_ms(t3, t2);
-
-    // Read back results
-    bo_c.sync(XCL_BO_SYNC_BO_FROM_DEVICE);
-    std::memcpy(C.data(), c_map, size_bytes);
-
-    auto t_end = now();
-    total_ms = elapsed_ms(t_end, t_start);
-    return true;
-}
-
 int main(int argc, char** argv) {
-    if (argc < 4) {
+    if (argc < 2) {
         std::cout << "Usage: " << argv[0]
-                  << " <vadd.xclbin> <vsub.xclbin> <vmult.xclbin>" << std::endl;
+                  << " <combined_xclbin>" << std::endl;
+        std::cout << "\nThis host loads one combined xclbin containing all 3 RTL\n"
+                  << "kernels (vadd/vsub/vmult). All kernels share a single static\n"
+                  << "shell, so loading one xclbin enables all operations without\n"
+                  << "additional reconfiguration." << std::endl;
         return EXIT_FAILURE;
     }
 
-    OpInfo ops[] = {
-        {"Vector Add",  argv[1], "krnl_vadd_rtl"},
-        {"Vector Sub",  argv[2], "krnl_vsub_rtl"},
-        {"Vector Mult", argv[3], "krnl_vmult_rtl"},
-    };
-
+    std::string xclbin_path = argv[1];
     auto t_total_start = now();
 
     // Stage 1: Generate test data
@@ -116,20 +73,55 @@ int main(int argc, char** argv) {
     std::cout << "[Stage 2] Device open: "
               << elapsed_ms(t3, t2) << " ms" << std::endl;
 
-    // Stage 3-5: Run each operation via DFX
+    // Stage 3: Load combined xclbin (static shell + all 3 kernels)
+    std::cout << "\n--- Loading combined xclbin ---\n  " << xclbin_path << std::endl;
+    auto t_load0 = now();
+    auto uuid = device.load_xclbin(xclbin_path);
+    auto t_load1 = now();
+    double xclbin_load_ms = elapsed_ms(t_load1, t_load0);
+    std::cout << "  Xclbin load: " << xclbin_load_ms << " ms" << std::endl;
+
+    // Stage 4: Run each kernel, verify results
     std::vector<int>* goldens[] = {&gold_add, &gold_sub, &gold_mult};
-    double load_times[3], exec_times[3], total_times[3];
+    double kernel_setup_ms[3], exec_times[3];
     bool all_pass = true;
 
     for (int op = 0; op < 3; op++) {
         std::cout << "\n--- " << ops[op].name << " (" << ops[op].kernel_name << ") ---"
                   << std::endl;
 
-        run_kernel(device, ops[op].xclbin, ops[op].kernel_name,
-                   A, B, C, load_times[op], exec_times[op], total_times[op]);
+        auto tk0 = now();
+        auto krnl = xrt::kernel(device, uuid, ops[op].kernel_name);
+        auto tk1 = now();
+        kernel_setup_ms[op] = elapsed_ms(tk1, tk0);
 
-        std::cout << "  xclbin load: " << load_times[op] << " ms" << std::endl;
-        std::cout << "  kernel exec: " << exec_times[op] << " ms" << std::endl;
+        size_t size_bytes = sizeof(int) * DATA_SIZE;
+        auto bo_a = xrt::bo(device, size_bytes, krnl.group_id(0));
+        auto bo_b = xrt::bo(device, size_bytes, krnl.group_id(1));
+        auto bo_c = xrt::bo(device, size_bytes, krnl.group_id(2));
+
+        auto a_map = bo_a.map<int*>();
+        auto b_map = bo_b.map<int*>();
+        auto c_map = bo_c.map<int*>();
+
+        std::memcpy(a_map, A.data(), size_bytes);
+        std::memcpy(b_map, B.data(), size_bytes);
+        std::fill(c_map, c_map + DATA_SIZE, 0);
+
+        bo_a.sync(XCL_BO_SYNC_BO_TO_DEVICE);
+        bo_b.sync(XCL_BO_SYNC_BO_TO_DEVICE);
+
+        auto tex0 = now();
+        auto run = krnl(bo_a, bo_b, bo_c, DATA_SIZE);
+        run.wait();
+        auto tex1 = now();
+        exec_times[op] = elapsed_ms(tex1, tex0);
+
+        bo_c.sync(XCL_BO_SYNC_BO_FROM_DEVICE);
+        std::memcpy(C.data(), c_map, size_bytes);
+
+        std::cout << "  kernel setup: " << kernel_setup_ms[op] << " ms" << std::endl;
+        std::cout << "  kernel exec:  " << exec_times[op] << " ms" << std::endl;
 
         // Verify
         bool match = true;
@@ -147,16 +139,22 @@ int main(int argc, char** argv) {
 
     // Timing Summary
     auto t_total_end = now();
-    std::cout << "\n========== DFX Timing Summary ==========" << std::endl;
+    std::cout << "\n========== Timing Summary ==========" << std::endl;
     std::cout << std::fixed << std::setprecision(4);
+    std::cout << "  Single xclbin load: " << xclbin_load_ms << " ms" << std::endl;
     for (int op = 0; op < 3; op++) {
         std::cout << "  " << ops[op].name << ":" << std::endl;
-        std::cout << "    xclbin load: " << load_times[op] << " ms" << std::endl;
-        std::cout << "    kernel exec: " << exec_times[op] << " ms" << std::endl;
-        std::cout << "    total:       " << total_times[op] << " ms" << std::endl;
+        std::cout << "    kernel setup: " << kernel_setup_ms[op] << " ms" << std::endl;
+        std::cout << "    kernel exec:  " << exec_times[op] << " ms" << std::endl;
     }
     std::cout << "  Overall elapsed: "
               << elapsed_ms(t_total_end, t_total_start) << " ms" << std::endl;
+
+    // Comparison with old approach (3 separate xclbins)
+    std::cout << "\n--- Comparison with old 3-xclbin approach ---" << std::endl;
+    std::cout << "  Old: 3 xclbin loads at ~6s each = ~18s total loading" << std::endl;
+    std::cout << "  New: 1 combined xclbin load = ~"
+              << (xclbin_load_ms / 1000.0) << "s total loading" << std::endl;
     std::cout << "==========================================" << std::endl;
 
     std::cout << "\nTEST " << (all_pass ? "PASSED" : "FAILED") << std::endl;
